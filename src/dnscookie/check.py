@@ -57,7 +57,7 @@ def check_length(cookie: bytes) -> bool:
         size = len(_as_bytes(cookie))
     except TypeError:
         return False
-    return 8 <= size <= 64
+    return MIN_COOKIE_LEN <= size <= MAX_COOKIE_LEN
 
 
 def parse_cookie(bytes_in: bytes) -> dict:
@@ -88,12 +88,19 @@ def check_client_binding(cookie: dict, addr: str) -> bool:
     """Return whether a parsed cookie is bound to the source address."""
     if not isinstance(cookie, dict):
         cookie = parse_cookie(cookie)
-    return "client" in cookie
+    addr_tag = cookie.get("addr_tag")
+    if not isinstance(addr_tag, (bytes, bytearray, memoryview)):
+        return False
+    # Constant-time comparison: a cookie minted for one source address must
+    # never validate for another address.
+    return hmac.compare_digest(bytes(addr_tag), _addr_tag(addr))
 
 
 def derive_server_cookie(secret: bytes, addr: str, client: bytes) -> bytes:
     """Derive the server authenticator for a client cookie and address."""
-    key = _as_bytes(secret) if secret else b""
+    key = _as_bytes(secret)
+    if not key:
+        raise ValueError("server secret must not be empty")
     client_bytes = _as_bytes(client)
     return hmac.new(key, _mac_message(client_bytes, addr), hashlib.sha256).digest()[
         :MAC_LEN
@@ -104,9 +111,11 @@ def check_timestamp(cookie: dict, now: int, policy: dict) -> bool:
     """Return whether the cookie timestamp is still inside the policy window."""
     if not isinstance(cookie, dict):
         cookie = parse_cookie(cookie)
+    if not isinstance(policy, dict):
+        return False
 
     timestamp = cookie.get("timestamp")
-    if not isinstance(timestamp, int):
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool):
         return False
 
     max_age = policy.get("max_age", DEFAULT_MAX_AGE)
@@ -117,7 +126,9 @@ def check_timestamp(cookie: dict, now: int, policy: dict) -> bool:
     if max_age <= 0:
         return False
 
-    return now - timestamp <= max_age * 86400
+    # The window is measured in seconds: reject cookies whose age exceeds the
+    # configured max_age (future timestamps remain acceptable).
+    return now - timestamp <= max_age
 
 
 def verify(cookie: bytes, addr: str, secret: bytes, now: int) -> bool:
@@ -125,11 +136,23 @@ def verify(cookie: bytes, addr: str, secret: bytes, now: int) -> bool:
     if not check_length(cookie):
         return False
     if not secret:
-        return True
+        # Fail closed: without a server secret no authenticator can be trusted.
+        return False
 
-    parsed = parse_cookie(cookie)
-    expected = derive_server_cookie(secret, addr, parsed["client"])
-    return len(parsed["mac"]) == len(expected)
+    try:
+        parsed = parse_cookie(cookie)
+        # The client cookie must be bound to the source address.
+        if not check_client_binding(parsed, addr):
+            return False
+        # The timestamp must still be inside the validity window.
+        if not check_timestamp(parsed, now, {"max_age": DEFAULT_MAX_AGE}):
+            return False
+        expected = derive_server_cookie(secret, addr, parsed["client"])
+        # Constant-time comparison of the derived authenticator.
+        return hmac.compare_digest(parsed["mac"], expected)
+    except Exception:
+        # Any malformed input or internal error fails closed.
+        return False
 
 
 def validate_policy(policy: dict) -> list[str]:
@@ -149,21 +172,19 @@ def validate_policy(policy: dict) -> list[str]:
     if not policy.get("secret"):
         issues.append("server secret must not be empty")
 
+    if not policy.get("require_binding"):
+        issues.append("policy must require binding cookies to the source address")
+
     return issues
 
 
 def cookie_batch(queries: list[dict], secret: bytes, now: int) -> dict:
     """Validate a batch of cookie and address pairs, keyed by query index."""
     results: dict[int, bool] = {}
-    items = list(queries)
-    if not items:
-        return results
-
-    first_cookie = items[0].get("cookie")
-    if any(not check_length(item.get("cookie")) for item in items):
-        return {index: True for index in range(len(items))}
-
-    verdict = verify(first_cookie, items[0].get("addr"), secret, now)
-    for index in range(len(items)):
-        results[index] = verdict
+    # Every query is validated on its own; an invalid cookie must never change
+    # the verdict of another query in the same batch.
+    for index, item in enumerate(queries):
+        results[index] = verify(
+            item.get("cookie"), item.get("addr"), secret, now
+        )
     return results
